@@ -12,7 +12,7 @@ Install: copy this file into the game's override folder. Remove: delete it.
 On/off: EEex Options, tab "Glide". EEex saves the settings in the game's settings file.
 --]]
 
-if Glide_Installed then return end   -- never hook twice
+if Glide_Installed then return end   -- already installed
 
 -- The settings as they are until the player changes them in EEex Options. A change made there is
 -- saved and from then on wins over these lines.
@@ -23,7 +23,8 @@ local GLIDE_IN_MS = 60                -- how long that slow move takes, in milli
 
 local REQUIRED = {
 	{"EEex_TryLabel", EEex_TryLabel}, {"EEex_ReadU8", EEex_ReadU8}, {"EEex_Read32", EEex_Read32},
-	{"EEex_Write32", EEex_Write32}, {"EEex_Utility_GetMicroseconds", EEex_Utility_GetMicroseconds},
+	{"EEex_Write32", EEex_Write32}, {"EEex_UDToPtr", EEex_UDToPtr},
+	{"EEex_Utility_GetMicroseconds", EEex_Utility_GetMicroseconds},
 	{"EEex_DisableCodeProtection", EEex_DisableCodeProtection},
 	{"EEex_EnableCodeProtection", EEex_EnableCodeProtection},
 	{"EEex_HookBeforeRestoreWithLabels", EEex_HookBeforeRestoreWithLabels},
@@ -32,9 +33,11 @@ local REQUIRED = {
 	{"EEex_HookIntegrityWatchdogRegister", EEex_HookIntegrityWatchdogRegister},
 }
 
+local BUILT_FOR = "The game runs without smooth movement. M_Glide.lua is built for BG2:EE 2.7.3.0 with EEex."
+
 local function refuse(reason)
 	error("[Glide] not installed: " .. reason
-		.. ". The game runs without smooth movement. M_Glide.lua is built for BG2:EE 2.7.3.0 with EEex.", 0)
+		.. ". " .. BUILT_FOR, 0)
 end
 
 local missing = nil
@@ -42,13 +45,13 @@ for _, required in ipairs(REQUIRED) do
 	if required[2] == nil then missing = required[1]; break end
 end
 if missing ~= nil then
-	if not EEex_Active then return end         -- no EEex: do nothing
+	if not EEex_Active then return end
 	refuse("EEex function " .. missing .. " not found")
 end
 
 -- Finding the hook point of the body
 local ANCHOR_LABEL = "Hook-CGameSprite::Render()-B3Invis"
-local SEARCH_LENGTH = 0x1300      -- bytes searched after the anchor; covers the rest of the function
+local SEARCH_LENGTH = 0x1300      -- bytes searched after the anchor
 local AFTER_CALL = {
 	0x8B, 0x55, 0x94, 0x4C, 0x8B, 0x4E, 0x18, 0x03, 0xD0, 0x89,
 	0x55, 0x94, 0x41, 0x8B, 0x81, 0x44, 0x02, 0x00, 0x00,
@@ -69,7 +72,7 @@ local LOCAL_Y = -0x6C
 -- Finding the hook point of the selection circle. The function that decides whether a circle is
 -- shown calls the function that draws it; the hook point is inside the called function.
 local MARKER_ANCHOR_LABEL = "Hook-CGameSprite::RenderMarkers()-B3Invis1"
-local MARKER_SEARCH_LENGTH = 0x430   -- bytes searched after the anchor; covers the rest of the function
+local MARKER_SEARCH_LENGTH = 0x430   -- bytes searched after the anchor
 local MARKER_CALL = {                -- the instructions before the call, and the call's first byte
 	0x48, 0x8D, 0x8E, 0xC8, 0x4B, 0x00, 0x00, 0x4C, 0x8B, 0xC6, 0x49, 0x8B, 0xD6, 0xE8,
 }
@@ -86,6 +89,9 @@ local MARKER_HOOK_SIZE = 8           -- the two hooked instructions; the second 
 -- The position handed to the circle's drawing function: two 32-bit numbers, x then y
 local POINT_SIZE = 8
 local POINT_Y = 4
+
+-- Fields of the creature, read through its address
+local OBJ_POS_X, OBJ_POS_Y, OBJ_ID = 0xC, 0x10, 0x48        -- CGameObject: m_pos, object id
 
 -- Gliding
 local US_PER_SECOND = 1000000
@@ -145,19 +151,13 @@ local function addToLocal(address, delta)
 	if delta ~= 0 then EEex_Write32(address, EEex_Read32(address) + delta) end
 end
 
--- One glide state per creature, keyed by the game's object id
--- Fields of a state s:
---   fromX, fromY, toX, toY, stepStart: the picture moves from (fromX, fromY) to the real position
---     (toX, toY) during glideUs microseconds, starting at stepStart; glideUs nil = real position shown
---   lastChange: time of the last change of m_pos;  gaps: the last gaps, newest first
---   lastGlideUs: the last glide duration used, kept across stops;  lastSeen: time of the last draw
---   pairAt, pairFor: the time one picture of the creature was worked out for, and which picture
---     (BODY or CIRCLE), until the creature's other picture has used that time too
---   ease: while a slow move on pause is under way, how far the picture was from the real position
---     when the pause began (x, y) and when that was (start);  easedPause: the pause it belongs to
+-- One glide state per creature, keyed by the game's object id: the glide from (fromX, fromY) to (toX, toY) from
+-- stepStart over glideUs (nil: real position shown), lastChange and gaps (newest first), lastGlideUs, lastSeen,
+-- pairAt and pairFor (the time and picture of one body-circle pair), ease and easedPause (the slow move on pause).
 local states = {}
 local enabled = true              -- the player's on/off switch, set at the end of the file
 local circlesGlide = CIRCLES_GLIDE
+local offsetsChecked, offsetsRight = false, false
 
 local function glideFraction(s, now)
 	if s.glideUs == nil then return 1 end
@@ -174,7 +174,7 @@ local function glideDuration(gaps)
 	return (short + long) / 2
 end
 
-local START_GUESS_US = 66667     -- two game ticks at 30 per second, the normal walking pace;
+local START_GUESS_US = 66667     -- two game ticks at 30 per second
 
 local function startStep(s, now, x, y)
 	local gap = s.lastChange and now - s.lastChange
@@ -190,7 +190,7 @@ local function startStep(s, now, x, y)
 	if #s.gaps == 0 then
 		s.fromX, s.fromY, s.glideUs = x, y, nil    -- shown at once
 	else
-		-- start the new glide where the picture is now, so it never jumps
+		-- start the new glide where the picture is now
 		local f = glideFraction(s, now)
 		s.fromX, s.fromY = s.fromX + f * (s.toX - s.fromX), s.fromY + f * (s.toY - s.fromY)
 		s.glideUs = #s.gaps >= GAP_HISTORY and glideDuration(s.gaps) or s.gaps[1]
@@ -207,7 +207,7 @@ local sweepStart = nil
 local function sweep(now)
 	for id, s in pairs(states) do
 		if now - s.lastSeen > FORGET_US then
-			states[id] = nil                       -- removing the current key during pairs is allowed in Lua
+			states[id] = nil
 		end
 	end
 end
@@ -224,9 +224,9 @@ end
 local BODY, CIRCLE = "body", "circle"
 local easesOnPause = {[BODY] = BODY_EASES_ON_PAUSE, [CIRCLE] = CIRCLE_EASES_ON_PAUSE}
 
--- In one screen redraw the game draws a creature's selection circle and its body one after the
--- other. Both are worked out for the moment of the first, so they never part by a rounding step.
-local PAIR_US = 50000             -- the two draws of one redraw are never this far apart
+-- A creature's selection circle and body drawn in one screen redraw are both worked out for the moment
+-- of the first.
+local PAIR_US = 50000             -- the longest time between the two draws of one redraw
 
 local function redrawTime(s, now, picture)
 	if s.pairFor ~= nil and s.pairFor ~= picture and now - s.pairAt < PAIR_US then
@@ -240,7 +240,7 @@ end
 -- Whether the game is paused, read from the game at most once per PAUSE_CHECK_US.
 local PAUSE_CHECK_US = 1000
 local paused = false
-local pauseCount = 0              -- pauses seen so far; tells one pause from the next
+local pauseCount = 0              -- pauses seen so far
 local pauseCheckedAt = nil
 local pauseReadable = true        -- false once reading the game's pause state has failed
 
@@ -264,8 +264,11 @@ end
 
 -- Where a creature's picture belongs at this moment, then its real position: four numbers.
 local function picturePosition(sprite, now, picture)
-	local id = sprite.m_id
-	local x, y = sprite.m_pos.x, sprite.m_pos.y
+	local address = EEex_UDToPtr(sprite)
+	-- local id = sprite.m_id
+	local id = EEex_Read32(address + OBJ_ID)
+	-- local x, y = sprite.m_pos.x, sprite.m_pos.y
+	local x, y = EEex_Read32(address + OBJ_POS_X), EEex_Read32(address + OBJ_POS_Y)
 	local s = states[id]
 	if s == nil then
 		states[id] = newState(x, y, now)
@@ -310,10 +313,29 @@ local function picturePosition(sprite, now, picture)
 	return glideX, glideY, x, y
 end
 
+-- Run once after each game start, at the first creature or circle drawn: whether the offsets OBJ_ID, OBJ_POS_X
+-- and OBJ_POS_Y give what EEex gives by name. If not, the file glides nothing and says so.
+local function offsetsMatch(sprite)
+	local address, position = EEex_UDToPtr(sprite), sprite.m_pos
+	return (EEex_Read32(address + OBJ_ID) - sprite.m_id) % RANGE_32 == 0
+		and (EEex_Read32(address + OBJ_POS_X) - position.x) % RANGE_32 == 0
+		and (EEex_Read32(address + OBJ_POS_Y) - position.y) % RANGE_32 == 0
+end
+
+local function checkOffsets(sprite)
+	offsetsChecked = true
+	local ok, same = pcall(offsetsMatch, sprite)
+	offsetsRight = ok and same
+	if not offsetsRight then
+		pcall(Infinity_DisplayString, "[Glide] switched off: a creature's id or position is not where this file reads it. " .. BUILT_FOR)
+	end
+end
+
 -- Called by the body hook for every creature the game draws. Moves the drawing function's copy of
 -- the position to where the picture belongs.
 function Glide_Hook_OnRender(sprite, framePointer)
-	if not enabled then return end
+	if not offsetsChecked then checkOffsets(sprite) end
+	if not (enabled and offsetsRight) then return end
 	local now = EEex_Utility_GetMicroseconds()
 	local shownX, shownY, x, y = picturePosition(sprite, now, BODY)
 	addToLocal(framePointer + LOCAL_X, shownX - x)
@@ -329,11 +351,16 @@ end
 -- Called by the circle hook for every selection circle the game draws. Writes where the circle
 -- belongs into the two numbers at point; the game draws the circle there.
 function Glide_Hook_OnMarker(sprite, point)
+	if not offsetsChecked then checkOffsets(sprite) end
 	local x, y
-	if enabled and circlesGlide then
+	if not offsetsRight then
+		x, y = sprite.m_pos.x, sprite.m_pos.y
+	elseif enabled and circlesGlide then
 		x, y = picturePosition(sprite, EEex_Utility_GetMicroseconds(), CIRCLE)
 	else
-		x, y = sprite.m_pos.x, sprite.m_pos.y
+		-- x, y = sprite.m_pos.x, sprite.m_pos.y
+		local address = EEex_UDToPtr(sprite)
+		x, y = EEex_Read32(address + OBJ_POS_X), EEex_Read32(address + OBJ_POS_Y)
 	end
 	EEex_Write32(point, x)
 	EEex_Write32(point + POINT_Y, y)
@@ -348,7 +375,7 @@ local markerPoint = EEex_Malloc(POINT_SIZE)
 
 EEex_DisableCodeProtection()
 
--- Shadow space must stay 80 (32 saved registers + 48 for two Lua arguments); less crashes the game.
+-- Shadow space 80 = 32 for saved registers + 48 for two Lua arguments.
 EEex_HookBeforeRestoreWithLabels(hookAddress, 0, HOOK_SIZE, HOOK_SIZE, {
 	{"hook_integrity_watchdog_ignore_registers", {
 		EEex_HookIntegrityWatchdogRegister.RAX, EEex_HookIntegrityWatchdogRegister.RDX,
@@ -380,9 +407,8 @@ EEex_HookBeforeRestoreWithLabels(hookAddress, 0, HOOK_SIZE, HOOK_SIZE, {
 	})
 )
 
--- The circle hook runs after the two hooked instructions, the second of which put the address of
--- the creature's position into r9. It points r9 at markerPoint, which Glide_Hook_OnMarker has
--- filled; if the Lua call fails, r9 gets the creature's position again.
+-- The circle hook runs after the two hooked instructions; it points r9 (the creature's position) at markerPoint,
+-- filled by Glide_Hook_OnMarker, or back at the position if the Lua call fails.
 -- Shadow space 72 = 24 for three saved registers + 48 for two Lua arguments.
 EEex_HookAfterRestoreWithLabels(markerHookAddress, 0, MARKER_HOOK_SIZE, MARKER_HOOK_SIZE, {
 	{"hook_integrity_watchdog_ignore_registers", {
@@ -425,19 +451,18 @@ EEex_EnableCodeProtection()
 
 Glide_Installed = true
 
--- The player's "On/Off" switch, for other files of the mod (M_GlideV.lua glides the view only while it is on).
+-- The player's "On/Off" switch, for other files of the mod; false until the offsets were checked and found right.
 function Glide_IsEnabled()
-	return enabled
+	return enabled and offsetsRight
 end
 
 -- Rows other files of the mod add below this file's rows in the "Glide" tab: functions that each return one
 -- EEex_Options_DisplayEntry. They are called when EEex builds the tab, after all override files have loaded.
 Glide_ExtraOptionEntries = Glide_ExtraOptionEntries or {}
 
--- The switches, in the EEex Options menu under the tab "Glide".
--- EEex saves each one in the game's settings file, section "Glide". Until the player changes one,
--- smooth movement is on and the others are as set at the top of this file. Without EEex's options
--- functions the mod simply stays as set there.
+-- The switches, in the EEex Options menu under the tab "Glide", saved by EEex in the game's settings file,
+-- section "Glide". Until the player changes one, the values at the top of this file hold; without EEex's
+-- options functions they stay.
 local OPTION_ENABLED = "Glide_Enabled"
 local OPTION_CIRCLES = "Glide_Circles"
 local OPTION_CIRCLE_EASE = "Glide_CircleEase"
@@ -472,7 +497,7 @@ local function optionsAvailable()
 		and EEex_Menu_AddTranslationLoadedListener and EEex_Options_EditType and EEex_Options_EditWidget
 end
 
--- The game rebuilds its table of interface texts when it loads a language; add ours each time.
+-- Adds this file's texts to the game's table of interface texts, again after each language load.
 local function addTexts()
 	if type(uiStrings) ~= "table" then return end
 	for key, text in pairs(TEXTS) do uiStrings[key] = text end
@@ -480,7 +505,7 @@ end
 
 local function setEnabled(value)
 	if value and not enabled then
-		states = {}               -- positions seen before the switch are stale; start afresh
+		states = {}               -- start afresh
 		sweepStart = nil
 	end
 	enabled = value

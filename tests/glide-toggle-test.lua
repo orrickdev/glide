@@ -14,7 +14,12 @@ options system (nothing from the game or EEex runs), and checks:
   saves settings    every option uses EEex's file storage, section "Glide"; a changed switch is written
                     through it, and the mod writes nothing to the settings file by itself
   restored          a game start with saved settings: smooth movement off and the glide-in time as saved
-  no key            the file names no key: no TOGGLE_KEY, no keybind, no on/off message
+  self-check right  the creature's id and position are where the file reads them: it glides, Glide_IsEnabled()
+                    is true and no message is shown
+  self-check wrong  the id is elsewhere: one message "[Glide] switched off: ...", no shift, the circle at
+                    the position EEex gives, Glide_IsEnabled() false
+  no key            the file names no key: no TOGGLE_KEY, no keybind, no on/off message; Infinity_DisplayString
+                    appears once, in the self-check's message
 Prints one line per check (PASS or FAIL); exits with 1 when any check fails.
 
 Run (Lua 5.2 or later):
@@ -41,12 +46,19 @@ local MARKER_FUNCTION_AT = 0x4000
 local MARKER_HOOK_OFFSET = 0xAA
 local POINT = 0xA000              -- what the stand-in EEex_Malloc returns: the circle's position
 local POINT_Y = 4
+-- The stand-in EEex_UDToPtr puts each creature's id and position at FIELDS
+local CREATURES_AT = 0x100000
+local CREATURE_SIZE = 0x1000
+local GAME_FIELDS = {id = 0x48, x = 0xC, y = 0x10}
+local MOVED_FIELDS = {id = 0x4C, x = 0xC, y = 0x10}
 local OPTION_ENABLED = "Glide_Enabled"
 local STEP_PX = 7                 -- one walking step
 local STEP_US = 66667             -- two game ticks
 local DRAW_US = 6944              -- one redraw at 144 per second
 local LATER_US = 1000000          -- a second later: a new walk, well after any glide has ended
-local KEY_WORDS = {"TOGGLE_KEY", "Keybind", "Infinity_DisplayString"}   -- none may be left in the mod
+local KEY_WORDS = {"TOGGLE_KEY", "Keybind"}   -- none may be left in the mod
+local MESSAGE_FUNCTION = "Infinity_DisplayString"
+local SWITCHED_OFF = "[Glide] switched off:"
 
 local function place(mem, at, bytes)
 	for i, b in ipairs(bytes) do mem[at + i - 1] = b end
@@ -117,9 +129,11 @@ local function newOptions(seen, stored)
 	}
 end
 
--- A fresh game state with EEex and its options; stored: the settings file, saved values by name.
-local function newEnvironment(stored)
+-- A fresh game state with EEex and its options; stored: the settings file, saved values by name;
+-- FIELDS: where the game keeps a creature's id and position (GAME_FIELDS when omitted).
+local function newEnvironment(stored, FIELDS)
 	stored = stored or {}
+	FIELDS = FIELDS or GAME_FIELDS
 	local seen = {writes = 0, messages = {}, options = {}, tabs = {}, translationListeners = {},
 		fileStorages = 0, fileWrites = 0, directWrites = 0, sections = {}}
 	local mem = {}
@@ -145,6 +159,11 @@ local function newEnvironment(stored)
 		EEex_GenLuaCall = function() return {} end,
 		EEex_HookBeforeRestoreWithLabels = function() end,
 		EEex_Malloc = function() return POINT end,
+		EEex_UDToPtr = function(sprite)
+			local address = CREATURES_AT + sprite.m_id * CREATURE_SIZE
+			mem[address + FIELDS.id], mem[address + FIELDS.x], mem[address + FIELDS.y] = sprite.m_id, sprite.m_pos.x, sprite.m_pos.y
+			return address
+		end,
 		EEex_HookAfterRestoreWithLabels = function() end,
 		uiStrings = {},
 		worldScreen = "world",
@@ -223,6 +242,8 @@ do
 	local sprite = {m_id = 1, m_pos = {x = 0, y = 0}}
 	local onWrites = walkOneStep(env, seen, clock, sprite, 0, 0)
 	report("on by default", onWrites > 0, string.format("writes on the draw after a step: %d", onWrites))
+	report("self-check right", onWrites > 0 and env.Glide_IsEnabled() == true and #seen.messages == 0,
+		string.format("writes %d, Glide_IsEnabled() %s, messages %d", onWrites, tostring(env.Glide_IsEnabled()), #seen.messages))
 
 	seen.options[OPTION_ENABLED]:set(0)
 	local offWrites = walkOneStep(env, seen, clock, sprite, STEP_PX, LATER_US)
@@ -309,7 +330,22 @@ do
 			GLIDE_IN_SET, tostring(enabledNow), writes, tostring(glideInNow)))
 end
 
--- No key is left in the mod file.
+-- A game whose creature keeps its id elsewhere.
+do
+	local env, seen, clock, _, mem = newEnvironment({}, MOVED_FIELDS)
+	assert(loadfile(hookPath, "t", env))()
+	local sprite = {m_id = 1, m_pos = {x = 0, y = 0}}
+	local writes = walkOneStep(env, seen, clock, sprite, 0, 0)
+	env.Glide_Hook_OnMarker(sprite, POINT)
+	local message = tostring(seen.messages[1])
+	report("self-check wrong", writes == 0 and #seen.messages == 1 and message:find(SWITCHED_OFF, 1, true) == 1
+		and mem[POINT] == sprite.m_pos.x and mem[POINT + POINT_Y] == sprite.m_pos.y and env.Glide_IsEnabled() == false,
+		string.format("writes %d, messages %d, circle at %s,%s, creature at %d,%d, Glide_IsEnabled() %s, message %q",
+			writes, #seen.messages, tostring(mem[POINT]), tostring(mem[POINT + POINT_Y]), sprite.m_pos.x, sprite.m_pos.y,
+			tostring(env.Glide_IsEnabled()), message))
+end
+
+-- No key is left in the mod file, and the one message is the self-check's.
 do
 	local file = assert(io.open(hookPath, "r"))
 	local source = file:read("*a")
@@ -318,7 +354,16 @@ do
 	for _, word in ipairs(KEY_WORDS) do
 		if source:find(word, 1, true) then found[#found + 1] = word end
 	end
-	report("no key", #found == 0, "found: " .. (#found == 0 and "none" or table.concat(found, ", ")))
+	local messageLines, selfCheckLines = 0, 0
+	for line in source:gmatch("[^\n]+") do
+		if line:find(MESSAGE_FUNCTION, 1, true) then
+			messageLines = messageLines + 1
+			if line:find(SWITCHED_OFF, 1, true) then selfCheckLines = selfCheckLines + 1 end
+		end
+	end
+	report("no key", #found == 0 and messageLines == 1 and selfCheckLines == 1,
+		string.format("found: %s; lines with %s %d, of them the self-check's %d",
+			#found == 0 and "none" or table.concat(found, ", "), MESSAGE_FUNCTION, messageLines, selfCheckLines))
 end
 
 print(string.format("%d failure(s)", failures))

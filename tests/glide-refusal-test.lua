@@ -99,6 +99,7 @@ local function newEnvironment(options)
 		EEex_ReadU8 = function(a) return mem[a] or 0 end,
 		EEex_Read32 = function(a) return mem[a] or 0 end,
 		EEex_Write32 = function(a, v) mem[a] = v; seen.writes = seen.writes + 1 end,
+		EEex_UDToPtr = function() return 0 end,
 		EEex_Malloc = function() seen.allocations = seen.allocations + 1; return MARKER_POINT end,
 		EEex_Utility_GetMicroseconds = function() return 0 end,
 		EEex_DisableCodeProtection = function() seen.unprotect = seen.unprotect + 1 end,

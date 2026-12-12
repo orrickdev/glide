@@ -1,5 +1,14 @@
 # Changelog
 
+## 3 - 2026-12-12
+
+- Three new optional files make spell pictures glide with the creatures. Each needs `M_Glide.lua` and follows its On/Off switch.
+  - `M_GAura.lua`: spell pictures that sit on a creature, its mirror images, and covers such as Sanctuary and the globes.
+  - `M_GBeam.lua`: beams such as Agannazar's Scorcher stay joined to the gliding caster and target.
+  - `M_GFly.lua`: flying spell pictures and missiles, the strike of Call Lightning, the moving parts of a Fireball, and sparkles.
+- `M_Glide.lua`, `M_GAura.lua`, `M_GBeam.lua` and `M_GFly.lua` check once after the game starts that they read a creature's id and position (`M_GBeam.lua` and `M_GFly.lua` also its area) from the right places in the game's memory. If not, the file switches itself off and prints one line starting with "[Glide] switched off:", "[GlideP] switched off:", "[GlideB] switched off:" or "[GlideF] switched off:". When `M_Glide.lua` switches itself off, the other files stop gliding as well.
+- `M_Glide.lua` and `M_GlideV.lua` are new versions. `M_Glide.lua` now reads a creature's id and position straight from the game's memory, which takes less time in every screen frame. The settings are unchanged.
+
 ## 2 - 2026-11-17
 
 - New optional file Glide View (`M_GlideV.lua`): the view glides when it follows a character (a held party number key, a double-click on an off-screen character's portrait, or a lock on a creature).

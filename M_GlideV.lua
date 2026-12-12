@@ -1,28 +1,26 @@
 --[[
-M_GlideV.lua - Glide View: smooth view follow for the Glide mod (one machine-code hook). 17 November 2026.
+M_GlideV.lua - Glide View: smooth view follow for the Glide mod (one machine-code hook).
 
 When the view is locked on a creature (cheat key Ctrl+P, the script action LockScroll(), or the Lua console),
 the game sets the view at its logic ticks to the creature's real position, so the view moves in steps. This
 file keeps the game's lock as it is and smooths the view: on every area redraw, inside the game's
 CInfinity::Render after the logic tick of that redraw and before anything is drawn, it moves the view towards
-the corner the game set last with a critically damped spring (smooth speed-up and slow-down, no overshoot;
-Game Programming Gems 4, ch. 1.10). The spring's time is "Follow Damping"; when the new corner is more than
-half a view away (the character was off-screen, e.g. a double-click on a portrait), "Jump Damping" is used
-until the view arrives. Both and a "View Damping" switch are in EEex Options, tab "Glide"; M_Glide.lua's "On/Off" switches this too. The view is left where it was set, so mouse clicks match the picture.
+the corner the game set last with a critically damped spring (smooth speed-up and slow-down, no overshoot).
+The spring's time is "Follow Damping"; when the new corner is more than half a view away (the creature was
+off-screen, e.g. a double-click on a portrait), "Jump Damping" is used until the view arrives. Both and a
+"View Damping" switch are in EEex Options, tab "Glide"; M_Glide.lua's "On/Off" switches this too. The view
+is left where it was set.
 
 It also smooths the follow made by holding a party member's number key: the game then re-centres the view on
 the member at every key repeat, setting the corner to the member's real position minus half the view size.
 Such a re-centre starts or feeds the same spring; 0.3 s without one ends it. Any other view move (the player
 scrolls) ends it at once and is left as it is.
 
-It does nothing while a cutscene runs or the game shakes the screen. Scripts' LockScroll()/UnlockScroll() keep
-working, because the lock stays the game's.
+It does nothing while a cutscene runs or the game shakes the screen. Scripts' LockScroll()/UnlockScroll()
+keep working.
 
-Where: EEex itself hooks the screen-shake check in CInfinity::Render (EEex label
-"Hook-CInfinity::Render()-HandleScreenShakeJmp"). Every way out of that check reaches the same instruction.
-This file finds that instruction through EEex's hook, checks its 12 bytes, and hooks it.
 Built for BG2:EE 2.7.3.0 with EEex v1.3.1; on any mismatch it refuses to install and prints why.
-Every event is printed with the prefix "[GlideView]". The file name must stay at most 8 characters before ".lua".
+Every event is printed with the prefix "[GlideView]".
 --]]
 
 if GlideView_Installed then return end
@@ -77,13 +75,15 @@ local JUMP_MAX_SPEED = math.huge  -- a jump is not limited
 local MAX_STEP_SECONDS = 0.1      -- a longer gap between redraws (loading, a menu) counts as this
 
 local PARTY_SIZE = 6
-local CENTRE_TOLERANCE = 1        -- pixels; the game centres with whole numbers
-local KEY_FOLLOW_US = 300000      -- a held key re-centres about 30 times a second; this long without one ends the follow
+local CENTRE_TOLERANCE = 1        -- pixels
+local KEY_FOLLOW_US = 300000      -- a key follow ends after this long without a re-centre
 local followSeconds = FOLLOW_DAMPING_MS / MS_PER_SECOND
 local jumpSeconds = JUMP_DAMPING_MS / MS_PER_SECOND
 local follow = nil    -- mode ("lock" or "key"), targetX/Y (corner the game set), x/y/velX/velY (spring), setX/setY, at,
-                      -- jump (true while gliding to a target that was more than half a view away)
-local lastCorner = nil   -- the view corner as the previous redraw left it
+                      -- jump (gliding to a target over half a view away), roundX/Y (the corner last fitted),
+                      -- id (the locked creature), keyUntil (a key follow does not end before this)
+local lastCornerX, lastCornerY = nil, nil   -- the view corner as the previous redraw left it
+local port, portW, portH = nil, nil, nil    -- the view rectangle of this redraw and its size, read at most once
 local broken = false  -- true once an error stopped the follow
 
 local viewOn = true    -- the player's "View Damping" switch
@@ -98,6 +98,20 @@ local function round(value)
 	return math.floor(value + 0.5)
 end
 
+local function viewPort(infinity)
+	if port == nil then port = infinity.rViewPort end
+	return port
+end
+
+-- Width and height of the view
+local function viewSize(infinity)
+	if portW == nil then
+		local rect = viewPort(infinity)
+		portW, portH = rect.right - rect.left, rect.bottom - rect.top
+	end
+	return portW, portH
+end
+
 -- The view corner (x, y) moved into the area's allowed range, the way EEex fits it
 local function fitView(infinity, x, y)
 	local fitX, fitY
@@ -105,7 +119,7 @@ local function fitView(infinity, x, y)
 		EEex_Write32(mem, x)
 		EEex_Write32(mem + INT_SIZE, y)
 		infinity:FitViewPosition(EEex_PtrToUD(mem, "Primitive<int>"),
-			EEex_PtrToUD(mem + INT_SIZE, "Primitive<int>"), infinity.rViewPort)
+			EEex_PtrToUD(mem + INT_SIZE, "Primitive<int>"), viewPort(infinity))
 		fitX, fitY = EEex_Read32(mem), EEex_Read32(mem + INT_SIZE)
 	end)
 	return fitX, fitY
@@ -125,62 +139,68 @@ local function springAxis(pos, vel, target, dt, seconds, maxSpeed)
 	return newPos, (vel - omega * temp) * decay
 end
 
--- The party member the game just centred the view on, or nil. When a party member's number key is held,
--- the game sets the view corner to the member's real position minus half the view size (measured in Orrick).
--- The key can be handled before a logic tick in the same redraw, so the member's position as the previous
--- redraw saw it counts as well.
-local lastPositions = {}   -- party slot -> {x, y} of the member at the end of the previous redraw
+-- The party slot of the member the game just centred the view on, or nil: the member whose position in this
+-- redraw, or in the previous one (not after a lock), minus half the view size is the view corner.
+local nowX, nowY = {}, {}     -- party slot -> m_pos of the member in this redraw, nil for an empty slot
+local lastX, lastY = {}, {}   -- the same at the end of the previous redraw
+local partyKnown = false      -- lastX, lastY hold the previous redraw's party
 
 local function centresOn(x, y, halfW, halfH, cornerX, cornerY)
 	return math.abs(x - halfW - cornerX) <= CENTRE_TOLERANCE and math.abs(y - halfH - cornerY) <= CENTRE_TOLERANCE
 end
 
-local function centredMember(infinity, cornerX, cornerY)
-	local port = infinity.rViewPort
-	local halfW = math.floor((port.right - port.left) / 2)
-	local halfH = math.floor((port.bottom - port.top) / 2)
+local function readParty()
 	for slot = 0, PARTY_SIZE - 1 do
 		local member = EEex_Sprite_GetInPortrait(slot)
 		if member ~= nil then
-			local before = lastPositions[slot]
-			if centresOn(member.m_pos.x, member.m_pos.y, halfW, halfH, cornerX, cornerY)
-					or (before ~= nil and centresOn(before.x, before.y, halfW, halfH, cornerX, cornerY)) then
-				return member
-			end
+			nowX[slot], nowY[slot] = member.m_pos.x, member.m_pos.y
+		else
+			nowX[slot], nowY[slot] = nil, nil
+		end
+	end
+end
+
+local function centredMember(infinity, cornerX, cornerY)
+	local width, height = viewSize(infinity)
+	local halfW, halfH = math.floor(width / 2), math.floor(height / 2)
+	for slot = 0, PARTY_SIZE - 1 do
+		local x, y = nowX[slot], nowY[slot]
+		if x ~= nil and (centresOn(x, y, halfW, halfH, cornerX, cornerY)
+				or (partyKnown and lastX[slot] ~= nil and centresOn(lastX[slot], lastY[slot], halfW, halfH, cornerX, cornerY))) then
+			return slot
 		end
 	end
 	return nil
 end
 
-local function rememberPositions()
-	for slot = 0, PARTY_SIZE - 1 do
-		local member = EEex_Sprite_GetInPortrait(slot)
-		lastPositions[slot] = member ~= nil and {x = member.m_pos.x, y = member.m_pos.y} or nil
-	end
-end
-
--- One spring step towards the target, and the view set to the result
-local function springView(infinity, now)
+-- One spring step towards the target, and the view set to the result. Returns the view corner it leaves.
+local function springView(infinity, now, moved, cornerX, cornerY)
 	local dt = math.min((now - follow.at) / US_PER_SECOND, MAX_STEP_SECONDS)
 	follow.at = now
 	local seconds = follow.jump and jumpSeconds or followSeconds
 	local maxSpeed = follow.jump and JUMP_MAX_SPEED or FOLLOW_MAX_SPEED
 	follow.x, follow.velX = springAxis(follow.x, follow.velX, follow.targetX, dt, seconds, maxSpeed)
 	follow.y, follow.velY = springAxis(follow.y, follow.velY, follow.targetY, dt, seconds, maxSpeed)
-	local newX, newY = fitView(infinity, round(follow.x), round(follow.y))
-	infinity.m_ptCurrentPosExact.x = newX * EXACT_SCALE
-	infinity.m_ptCurrentPosExact.y = newY * EXACT_SCALE
+	local x, y = round(follow.x), round(follow.y)
+	-- The view still stands where the same corner was fitted and set in a redraw before
+	if not moved and x == follow.roundX and y == follow.roundY then return cornerX, cornerY end
+	follow.roundX, follow.roundY = x, y
+	local newX, newY = fitView(infinity, x, y)
+	local exact = infinity.m_ptCurrentPosExact
+	exact.x = newX * EXACT_SCALE
+	exact.y = newY * EXACT_SCALE
 	infinity.nNewX, infinity.nNewY = newX, newY
 	infinity.m_updateListenPosition = 1
 	follow.setX, follow.setY = newX, newY
 	if follow.jump and newX == follow.targetX and newY == follow.targetY then follow.jump = false end
+	return newX, newY
 end
 
 -- A new target for the spring; more than half a view away from the view makes it a jump
 local function setTarget(infinity, x, y)
 	follow.targetX, follow.targetY = x, y
-	local port = infinity.rViewPort
-	if math.abs(x - follow.x) > (port.right - port.left) / 2 or math.abs(y - follow.y) > (port.bottom - port.top) / 2 then
+	local width, height = viewSize(infinity)
+	if math.abs(x - follow.x) > width / 2 or math.abs(y - follow.y) > height / 2 then
 		follow.jump = true
 	end
 end
@@ -192,17 +212,19 @@ local function startFollow(mode, fromX, fromY, toX, toY, now, label)
 end
 
 local function inRender(infinityAddress)
+	port, portW, portH = nil, nil, nil
+	if not isOn() then follow = nil; lastCornerX = nil; return end
 	local chitin = EngineGlobals.g_pBaldurChitin
-	if not isOn() or chitin:virtual_CutsceneModeActive() ~= 0 then follow = nil; lastCorner = nil; return end
+	if chitin:virtual_CutsceneModeActive() ~= 0 then follow = nil; lastCornerX = nil; return end
 	local area = EEex_Area_GetVisible()
-	if area == nil then follow = nil; lastCorner = nil; return end
+	if area == nil then follow = nil; lastCornerX = nil; return end
 	local infinity = area.m_cInfinity
-	if EEex_UDToPtr(infinity) ~= infinityAddress then return end   -- another view is being drawn
 	local cornerX, cornerY = infinity.nNewX, infinity.nNewY
-	if infinity.m_bScreenShake ~= 0 then lastCorner = nil; return end   -- the shake moves the view this redraw
+	if EEex_UDToPtr(infinity) ~= infinityAddress then return end   -- another view is being drawn
+	if infinity.m_bScreenShake ~= 0 then lastCornerX = nil; return end   -- the shake moves the view this redraw
 	local now = EEex_Utility_GetMicroseconds()
 	-- The view was moved by the game since the last redraw (its follow, a party key, a scroll)
-	local moved = lastCorner == nil or cornerX ~= lastCorner.x or cornerY ~= lastCorner.y
+	local moved = lastCornerX == nil or cornerX ~= lastCornerX or cornerY ~= lastCornerY
 
 	local lockId = chitin.m_pEngineWorld.m_scrollLockId
 	local locked = nil
@@ -211,6 +233,7 @@ local function inRender(infinityAddress)
 		if locked ~= nil and not EEex_UDEqual(locked.m_pArea, area) then locked = nil end
 	end
 
+	local x, y = cornerX, cornerY
 	if locked ~= nil then
 		-- Lock (Ctrl+P, LockScroll(), console): glide towards every corner the game sets
 		if follow == nil or follow.mode ~= "lock" or follow.id ~= lockId then
@@ -219,16 +242,18 @@ local function inRender(infinityAddress)
 		elseif moved then
 			setTarget(infinity, cornerX, cornerY)
 		end
-		springView(infinity, now)
+		x, y = springView(infinity, now, moved, cornerX, cornerY)
+		partyKnown = false
 	else
 		if follow ~= nil and follow.mode == "lock" then follow = nil end
+		readParty()
 		if moved then
-			local member = lastCorner ~= nil and centredMember(infinity, cornerX, cornerY) or nil
-			if member ~= nil then
+			local slot = lastCornerX ~= nil and centredMember(infinity, cornerX, cornerY) or nil
+			if slot ~= nil then
 				-- A held party key centred the view: glide there from where the view was
 				if follow == nil then
-					startFollow("key", lastCorner.x, lastCorner.y, lastCorner.x, lastCorner.y, now,
-						"following a party key, id " .. member.m_id)
+					startFollow("key", lastCornerX, lastCornerY, lastCornerX, lastCornerY, now,
+						"following a party key, id " .. EEex_Sprite_GetInPortrait(slot).m_id)
 				end
 				setTarget(infinity, cornerX, cornerY)
 				follow.keyUntil = now + KEY_FOLLOW_US
@@ -239,36 +264,30 @@ local function inRender(infinityAddress)
 			end
 		end
 		if follow ~= nil then
-			springView(infinity, now)
+			x, y = springView(infinity, now, moved, cornerX, cornerY)
 			local settled = follow.setX == follow.targetX and follow.setY == follow.targetY
 			if settled and now > follow.keyUntil then
 				follow = nil
 				print("[GlideView] party key follow ended")
 			end
 		end
+		lastX, nowX = nowX, lastX
+		lastY, nowY = nowY, lastY
+		partyKnown = true
 	end
-	lastCorner = {x = infinity.nNewX, y = infinity.nNewY}
-	rememberPositions()
+	lastCornerX, lastCornerY = x, y
 end
 
 -- Called by the hook once per area redraw, inside CInfinity::Render, with the address of the view being drawn
-GlideView_InRenderCorner = nil   -- for test aids: the corner after this call
 function GlideView_Hook_InRender(infinityAddress)
 	if not broken then
-		local ok, problem = pcall(inRender, infinityAddress)
+		local ok, result = pcall(inRender, infinityAddress)
 		if not ok then
 			broken = true
 			follow = nil
-			print("[GlideView] stopped after an error: " .. tostring(problem))
+			print("[GlideView] stopped after an error: " .. tostring(result))
 		end
 	end
-	local area = EEex_Area_GetVisible()
-	if area ~= nil then GlideView_InRenderCorner = area.m_cInfinity.nNewX end
-end
-
--- For test aids: the id this file follows, or nil
-function GlideView_FollowId()
-	return follow and follow.id
 end
 
 local hookAddress, problem = findHookAddress()
@@ -279,7 +298,7 @@ end
 
 EEex_DisableCodeProtection()
 
--- Shadow space 96 = 48 for six saved registers + 48 for a Lua call with one argument (rbx: the CInfinity drawn).
+-- Shadow space 96: six saved registers and a Lua call with one argument (rbx: the CInfinity drawn).
 EEex_HookBeforeRestoreWithLabels(hookAddress, 0, HOOK_SIZE, HOOK_SIZE, {
 	{"hook_integrity_watchdog_ignore_registers", {
 		EEex_HookIntegrityWatchdogRegister.RAX,
@@ -314,10 +333,9 @@ EEex_HookBeforeRestoreWithLabels(hookAddress, 0, HOOK_SIZE, HOOK_SIZE, {
 
 EEex_EnableCodeProtection()
 
--- The "View Damping" switch and the two damping settings, in the EEex Options menu under M_Glide.lua's tab "Glide", below its rows.
--- M_Glide.lua's "On/Off" switches this file too. EEex saves the values in the game's settings file,
--- section "Glide". Without EEex's options functions, or an M_Glide.lua without Glide_ExtraOptionEntries,
--- the values at the top stay.
+-- The "View Damping" switch and the two damping settings, below M_Glide.lua's rows in EEex Options, tab "Glide";
+-- saved by EEex in the game's settings file, section "Glide". Without EEex's options functions, or an M_Glide.lua
+-- without Glide_ExtraOptionEntries, the values at the top stay.
 local SETTINGS_SECTION = "Glide"
 local TEXTS = {
 	Glide_Enabled_Description = "Walking creatures glide between the game's movement steps, and the view glides when it follows a character: a held party number key, a double-click on a portrait, or a lock on a creature.",
@@ -337,8 +355,8 @@ local function optionsAvailable()
 		and type(Glide_ExtraOptionEntries) == "table"
 end
 
--- The game rebuilds its table of interface texts when it loads a language; add ours each time.
--- Registered after M_Glide.lua's, so the "On/Off" description above replaces Glide's own.
+-- Adds this file's texts to the game's table of interface texts, again after each language load; the "On/Off"
+-- description above replaces M_Glide.lua's.
 local function addTexts()
 	if type(uiStrings) ~= "table" then return end
 	for key, text in pairs(TEXTS) do uiStrings[key] = text end
@@ -395,11 +413,6 @@ if optionsAvailable() then
 	table.insert(Glide_ExtraOptionEntries, dampingEntry("GlideView_JumpMs"))
 else
 	print("[GlideView] EEex options functions or Glide's tab not found: the damping stays as written at the top of the file")
-end
-
--- For test aids: the current settings
-function GlideView_Settings()
-	return isOn(), followSeconds, jumpSeconds
 end
 
 GlideView_Installed = true

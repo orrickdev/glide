@@ -46,12 +46,16 @@ local FRAME_POINTER = 0x9000                -- the body's drawing function keeps
 local LOCAL_X, LOCAL_Y = FRAME_POINTER - 0x70, FRAME_POINTER - 0x6C
 local POINT = 0xA000                        -- what the stand-in EEex_Malloc returns: the circle's position
 local POINT_Y = 4
+-- The stand-in EEex_UDToPtr puts each creature's id and position where the game keeps them
+local CREATURES_AT = 0x100000
+local CREATURE_SIZE = 0x1000
+local FIELDS = {id = 0x48, x = 0xC, y = 0x10}
 
 local STEP_PX = 7                 -- one walking step
 local GLIDE_US = 66667            -- the glide length the mod starts with (START_GUESS_US in M_Glide.lua)
 local DRAW_US = 6944              -- one redraw at 144 per second
 local WITHIN_REDRAW_US = 100      -- between the two draws of one creature in one redraw
-local SLOW_REDRAW_US = 4300       -- the same under load; the largest seen in a crowded hall was 4215
+local SLOW_REDRAW_US = 4300       -- the same under load
 local BEFORE_HALF_PIXEL_US = 4700 -- the glide of STEP_PX reaches half a pixel 4762 microseconds after its start
 local START_Y = 300
 local FAR_PX = 500                -- longer than the mod glides (MAX_GLIDE_DISTANCE in M_Glide.lua)
@@ -86,6 +90,11 @@ local function newGame(hookPath, settings)
 		EEex_Read32 = function(a) return mem[a] or 0 end,
 		EEex_Write32 = function(a, v) mem[a] = v end,
 		EEex_Malloc = function() return POINT end,
+		EEex_UDToPtr = function(sprite)
+			local address = CREATURES_AT + sprite.m_id * CREATURE_SIZE
+			mem[address + FIELDS.id], mem[address + FIELDS.x], mem[address + FIELDS.y] = sprite.m_id, sprite.m_pos.x, sprite.m_pos.y
+			return address
+		end,
 		EEex_Utility_GetMicroseconds = function() return game.now end,
 		EEex_DisableCodeProtection = function() end,
 		EEex_EnableCodeProtection = function() end,
